@@ -530,7 +530,7 @@
             </h3>
             
             <p class="text-xs text-slate-500 mb-4 font-mono">
-                Version 3.0.2 &bull; November 2026
+                Version 3.1.0 &bull; December 2026
             </p>
             
             <p class="text-sm text-slate-300 mb-4 leading-relaxed">
@@ -719,45 +719,242 @@
         // Ensure pitch remains normal when speeding up/down
         els.audio.preservesPitch = true; 
 
-        // --- Web Audio API Gain Routing (Required for iOS/iPhone software volume control) ---
+        // --- Sample-Accurate Web Audio API Mixing Engine (adapted from mixer.html) ---
         let sharedAudioCtx = null;
         let mainGainNode = null;
-        let mainSourceNode = null;
+        let mainBuffer = null;
+        let mainSourceNode = null; // Active AudioBufferSourceNode for main track
         let currentMasterVolume = 1.0;
+        let currentPlaybackRate = 1.0;
+
+        // Rate-integrated song clock & transport state
+        let isEnginePlaying = false;
+        let songOffsetAtAnchor = 0;
+        let ctxTimeAtAnchor = 0;
+        let engineDuration = 0;
+        let rafPlayheadId = null;
+        let iosSessionPrimed = false;
+        let silentAudioEl = null;
+
+        function getSilentMediaElement() {
+            if (silentAudioEl) return silentAudioEl;
+            const numSamples = 8000; // 1 second at 8kHz mono PCM
+            const dataSize = numSamples * 2;
+            const buffer = new ArrayBuffer(44 + dataSize);
+            const view = new DataView(buffer);
+            const writeStr = (offset, str) => {
+                for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+            };
+            writeStr(0, "RIFF");
+            view.setUint32(4, 36 + dataSize, true);
+            writeStr(8, "WAVE");
+            writeStr(12, "fmt ");
+            view.setUint32(16, 16, true);
+            view.setUint16(20, 1, true); // PCM
+            view.setUint16(22, 1, true); // Mono
+            view.setUint32(24, 8000, true);
+            view.setUint32(28, 16000, true);
+            view.setUint16(32, 2, true);
+            view.setUint16(34, 16, true);
+            writeStr(36, "data");
+            view.setUint32(40, dataSize, true);
+
+            const blob = new Blob([buffer], { type: "audio/wav" });
+            const audio = document.createElement("audio");
+            audio.src = URL.createObjectURL(blob);
+            audio.loop = true;
+            audio.setAttribute("playsinline", "");
+            audio.setAttribute("webkit-playsinline", "");
+            audio.preload = "auto";
+            silentAudioEl = audio;
+            return audio;
+        }
+
+        function primeIosAudioSession() {
+            const mediaEl = getSilentMediaElement();
+            if (mediaEl.paused) {
+                mediaEl.play().then(() => {
+                    iosSessionPrimed = true;
+                }).catch(() => {});
+            }
+        }
 
         function ensureAudioContext() {
             if (!sharedAudioCtx) {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
                 sharedAudioCtx = new AudioCtx();
+                sharedAudioCtx.onstatechange = () => {
+                    if (sharedAudioCtx.state === 'running' && isEnginePlaying) {
+                        resyncMixedSources(getEnginePosition());
+                    }
+                };
             }
-            if (sharedAudioCtx.state === 'suspended') {
+            primeIosAudioSession();
+            if (sharedAudioCtx.state === 'suspended' || sharedAudioCtx.state === 'interrupted') {
                 sharedAudioCtx.resume().catch(() => {});
             }
             if (!mainGainNode) {
                 mainGainNode = sharedAudioCtx.createGain();
                 mainGainNode.gain.value = currentMasterVolume;
                 mainGainNode.connect(sharedAudioCtx.destination);
-                try {
-                    mainSourceNode = sharedAudioCtx.createMediaElementSource(els.audio);
-                    mainSourceNode.connect(mainGainNode);
-                } catch (e) {
-                    console.warn("MediaElementSource setup:", e);
-                }
             }
+            try {
+                const emptyBuf = sharedAudioCtx.createBuffer(1, 1, sharedAudioCtx.sampleRate);
+                const dummy = sharedAudioCtx.createBufferSource();
+                dummy.buffer = emptyBuf;
+                dummy.connect(sharedAudioCtx.destination);
+                dummy.start(0);
+            } catch (_) {}
         }
 
         function setMasterVolume(vol) {
             currentMasterVolume = parseFloat(vol);
             if (mainGainNode && sharedAudioCtx) {
-                mainGainNode.gain.setValueAtTime(currentMasterVolume, sharedAudioCtx.currentTime);
+                mainGainNode.gain.setTargetAtTime(currentMasterVolume, sharedAudioCtx.currentTime, 0.015);
             } else {
                 els.audio.volume = currentMasterVolume;
             }
         }
 
+        function getEngineDuration() {
+            let dur = mainBuffer ? mainBuffer.duration : 0;
+            followers.forEach((f) => {
+                if (f.buffer && f.buffer.duration > dur) dur = f.buffer.duration;
+            });
+            if (!dur && els.audio.duration && !isNaN(els.audio.duration)) {
+                dur = els.audio.duration;
+            }
+            return dur || 0;
+        }
+
+        function getEnginePosition() {
+            if (!isEnginePlaying || !sharedAudioCtx) return songOffsetAtAnchor;
+            const elapsedCtx = Math.max(0, sharedAudioCtx.currentTime - ctxTimeAtAnchor);
+            const pos = songOffsetAtAnchor + elapsedCtx * currentPlaybackRate;
+            const dur = getEngineDuration();
+            return dur > 0 ? Math.min(pos, dur) : pos;
+        }
+
+        function stopMixedSources() {
+            if (mainSourceNode) {
+                mainSourceNode.onended = null;
+                try { mainSourceNode.stop(); } catch (_) {}
+                try { mainSourceNode.disconnect(); } catch (_) {}
+                mainSourceNode = null;
+            }
+            followers.forEach((f) => {
+                if (f.sourceNode) {
+                    f.sourceNode.onended = null;
+                    try { f.sourceNode.stop(); } catch (_) {}
+                    try { f.sourceNode.disconnect(); } catch (_) {}
+                    f.sourceNode = null;
+                }
+            });
+            if (rafPlayheadId !== null) {
+                cancelAnimationFrame(rafPlayheadId);
+                rafPlayheadId = null;
+            }
+        }
+
+        function startMixedSources(offsetSec = songOffsetAtAnchor) {
+            ensureAudioContext();
+            stopMixedSources();
+
+            const dur = getEngineDuration();
+            const safeOffset = dur > 0 ? Math.max(0, Math.min(offsetSec, Math.max(0, dur - 0.005))) : Math.max(0, offsetSec);
+            const lookahead = 0.08; // 80ms lookahead locks all sources onto the exact same hardware frame
+            const scheduledStart = sharedAudioCtx.currentTime + lookahead;
+
+            if (mainBuffer && safeOffset < mainBuffer.duration) {
+                const src = sharedAudioCtx.createBufferSource();
+                src.buffer = mainBuffer;
+                src.playbackRate.value = currentPlaybackRate;
+                src.connect(mainGainNode);
+                src.start(scheduledStart, safeOffset);
+                mainSourceNode = src;
+            }
+
+            followers.forEach((f) => {
+                if (f.buffer && f.gainNode && safeOffset < f.buffer.duration) {
+                    const fSrc = sharedAudioCtx.createBufferSource();
+                    fSrc.buffer = f.buffer;
+                    fSrc.playbackRate.value = currentPlaybackRate;
+                    fSrc.connect(f.gainNode);
+                    fSrc.start(scheduledStart, safeOffset);
+                    f.sourceNode = fSrc;
+                }
+            });
+
+            songOffsetAtAnchor = safeOffset;
+            ctxTimeAtAnchor = scheduledStart;
+            isEnginePlaying = true;
+            updatePlayState();
+            startEngineClockLoop();
+        }
+
+        function pauseMixedSources() {
+            if (!isEnginePlaying) {
+                stopMixedSources();
+                updatePlayState();
+                return;
+            }
+            songOffsetAtAnchor = getEnginePosition();
+            stopMixedSources();
+            isEnginePlaying = false;
+            updatePlayState();
+        }
+
+        function resyncMixedSources(offsetSec) {
+            if (!isEnginePlaying) {
+                songOffsetAtAnchor = Math.max(0, offsetSec);
+                syncPlaybackUI(songOffsetAtAnchor);
+                return;
+            }
+            startMixedSources(offsetSec);
+        }
+
+        function seekEngineTo(targetSec, autoResumeIfPlaying = true) {
+            clearLoopPause();
+            const dur = getEngineDuration();
+            const clamped = dur > 0 ? Math.max(0, Math.min(targetSec, dur)) : Math.max(0, targetSec);
+            if (isEnginePlaying && autoResumeIfPlaying) {
+                startMixedSources(clamped);
+            } else {
+                songOffsetAtAnchor = clamped;
+                syncPlaybackUI(clamped);
+            }
+        }
+
+        function setEnginePlaybackRate(rate) {
+            const parsed = parseFloat(rate) || 1.0;
+            if (isEnginePlaying && sharedAudioCtx) {
+                songOffsetAtAnchor = getEnginePosition();
+                ctxTimeAtAnchor = sharedAudioCtx.currentTime;
+            }
+            currentPlaybackRate = parsed;
+            els.audio.playbackRate = parsed;
+            if (mainSourceNode && sharedAudioCtx) {
+                mainSourceNode.playbackRate.setTargetAtTime(parsed, sharedAudioCtx.currentTime, 0.015);
+            }
+            followers.forEach((f) => {
+                f.audio.playbackRate = parsed;
+                if (f.sourceNode && sharedAudioCtx) {
+                    f.sourceNode.playbackRate.setTargetAtTime(parsed, sharedAudioCtx.currentTime, 0.015);
+                }
+            });
+        }
+
         // Unlock Web Audio Context on first user interaction (required on iOS Safari)
         ['touchstart', 'mousedown', 'keydown'].forEach(evt => {
             window.addEventListener(evt, ensureAudioContext, { once: true, passive: true });
+        });
+
+        document.addEventListener('visibilitychange', async () => {
+            if (!isEnginePlaying || document.hidden || !sharedAudioCtx) return;
+            if (sharedAudioCtx.state !== 'running') {
+                try { await sharedAudioCtx.resume(); } catch (_) {}
+            }
+            resyncMixedSources(getEnginePosition());
         });
 
         // State variables
@@ -830,7 +1027,7 @@
             }, 750);
         };
 
-        window.addFollower = function(index, isRestoring = false) {
+        window.addFollower = async function(index, isRestoring = false) {
             const item = playlistFiles[index];
             if (!item || !item.file) return;
             const file = item.file;
@@ -849,34 +1046,31 @@
 
             ensureAudioContext();
 
-            // 1. HARD STOP - Pause main track immediately
-            const wasPlaying = !els.audio.paused;
+            // 1. Pause active nodes and anchor current song offset
+            const wasPlaying = isEnginePlaying;
+            const currentPos = getEnginePosition();
             isSyncingUI = true; 
-            els.audio.pause();
-            followers.forEach(f => f.audio.pause());
-            updatePlayState(); // Prevents UI flip-flopping
+            pauseMixedSources();
+            updatePlayState();
 
             // 2. Initialize new follower
             const followerUrl = URL.createObjectURL(file);
             const audioObj = new Audio(followerUrl);
             audioObj.preservesPitch = true;
             audioObj.volume = 1.0;
-            audioObj.playbackRate = els.audio.playbackRate;
+            audioObj.playbackRate = currentPlaybackRate;
 
             let fGainNode = null, fSourceNode = null;
             if (sharedAudioCtx) {
                 fGainNode = sharedAudioCtx.createGain();
                 fGainNode.gain.value = 1.0;
                 fGainNode.connect(sharedAudioCtx.destination);
-                try {
-                    fSourceNode = sharedAudioCtx.createMediaElementSource(audioObj);
-                    fSourceNode.connect(fGainNode);
-                } catch (e) {}
             }
             
             const follower = {
                 id: followerIdCounter++,
                 file: file,
+                buffer: null,
                 audio: audioObj,
                 objectUrl: followerUrl,
                 gainNode: fGainNode,
@@ -889,53 +1083,22 @@
             renderFollowers();
             if (!isRestoring) saveStateToDB();
 
-            // 3. Kick off load and iOS unlock
-            audioObj.load();
-            const unlock = audioObj.play();
-            if (unlock !== undefined) {
-                unlock.catch(() => {}); // catch AbortError safely
+            // 3. Decode follower AudioBuffer for sample-accurate synchronized playback
+            try {
+                const arrBuf = await file.arrayBuffer();
+                follower.buffer = await sharedAudioCtx.decodeAudioData(arrBuf);
+            } catch (e) {
+                console.warn("Could not decode follower buffer:", e);
             }
 
-            const finalizeSync = () => {
-                const targetTime = els.audio.currentTime;
-                
-                // SAFELY align all trackers - ensuring readyState is sufficient prevents fatal iOS crash (InvalidStateError)
-                if (audioObj.readyState >= 1) audioObj.currentTime = targetTime;
-                followers.forEach(f => {
-                    if (f.audio.readyState >= 1) f.audio.currentTime = targetTime;
-                });
-                
-                if (wasPlaying || !els.audio.paused) {
-                    // Slight timeout gives hardware decoders time to buffer at the new currentTime
-                    setTimeout(() => {
-                        els.audio.play().catch(e => console.log(e));
-                        followers.forEach(f => f.audio.play().catch(e => console.log(e)));
-                        isSyncingUI = false;
-                        updatePlayState();
-                    }, 100);
-                } else {
-                    audioObj.pause();
-                    isSyncingUI = false;
-                    updatePlayState();
-                }
-            };
-
-            // Wait for metadata/canplay before assigning currentTime
-            if (audioObj.readyState >= 3) {
-                finalizeSync();
+            songOffsetAtAnchor = currentPos;
+            if (wasPlaying) {
+                startMixedSources(currentPos);
             } else {
-                const onCanPlay = () => {
-                    audioObj.removeEventListener('canplay', onCanPlay);
-                    finalizeSync();
-                };
-                audioObj.addEventListener('canplay', onCanPlay);
-                
-                // Failsafe timeout prevents the whole UI from freezing indefinitely
-                setTimeout(() => {
-                    audioObj.removeEventListener('canplay', onCanPlay);
-                    finalizeSync();
-                }, 1500); 
+                syncPlaybackUI(currentPos);
             }
+            isSyncingUI = false;
+            updatePlayState();
         };
 
         window.removeFollower = function(id) {
@@ -947,6 +1110,7 @@
                     URL.revokeObjectURL(followers[index].objectUrl);
                 }
                 if (followers[index].sourceNode) {
+                    try { followers[index].sourceNode.stop(); } catch (_) {}
                     try { followers[index].sourceNode.disconnect(); } catch (e) {}
                 }
                 if (followers[index].gainNode) {
@@ -963,7 +1127,10 @@
                 f.audio.pause();
                 f.audio.src = '';
                 if (f.objectUrl) { URL.revokeObjectURL(f.objectUrl); }
-                if (f.sourceNode) { try { f.sourceNode.disconnect(); } catch (e) {} }
+                if (f.sourceNode) {
+                    try { f.sourceNode.stop(); } catch (_) {}
+                    try { f.sourceNode.disconnect(); } catch (e) {}
+                }
                 if (f.gainNode) { try { f.gainNode.disconnect(); } catch (e) {} }
             });
             followers = [];
@@ -1002,7 +1169,7 @@
                     ensureAudioContext();
                     f.volume = parseFloat(e.target.value);
                     if (f.gainNode && sharedAudioCtx) {
-                        f.gainNode.gain.setValueAtTime(f.volume, sharedAudioCtx.currentTime);
+                        f.gainNode.gain.setTargetAtTime(f.volume, sharedAudioCtx.currentTime, 0.015);
                     } else {
                         f.audio.volume = f.volume;
                     }
@@ -1025,38 +1192,9 @@
             });
         }
 
-        // --- Lead Audio Event Synchronization with Followers ---
-        els.audio.addEventListener('play', () => {
-            ensureAudioContext();
-            clearLoopPause();
-            followers.forEach(f => {
-                if (Math.abs(f.audio.currentTime - els.audio.currentTime) > 0.1) {
-                    if (f.audio.readyState >= 1) f.audio.currentTime = els.audio.currentTime;
-                }
-                f.audio.play().catch(e => console.log(e));
-            });
-            updatePlayState();
-        });
-        
-        els.audio.addEventListener('pause', () => {
-            followers.forEach(f => f.audio.pause());
-            updatePlayState();
-        });
-        
-        els.audio.addEventListener('seeking', () => {
-            clearLoopPause();
-        });
-
-        els.audio.addEventListener('seeked', () => {
-            followers.forEach(f => {
-                if (Math.abs(f.audio.currentTime - els.audio.currentTime) > 0.15) {
-                    if (f.audio.readyState >= 1) f.audio.currentTime = els.audio.currentTime;
-                }
-            });
-        });
-        
+        // --- Lead Audio Event Synchronization with Sample-Accurate Buffer Engine ---
         els.audio.addEventListener('ratechange', () => {
-            followers.forEach(f => f.audio.playbackRate = els.audio.playbackRate);
+            setEnginePlaybackRate(els.audio.playbackRate);
         });
 
         // --- Persistence (IndexedDB) ---
@@ -1190,6 +1328,9 @@
                     playlistFiles[currentFileIndex].followerNames = followers.map(f => f.file.name);
                 }
                 
+                pauseMixedSources();
+                mainBuffer = null;
+                songOffsetAtAnchor = 0;
                 els.audio.pause();
                 clearFollowers();
                 
@@ -1293,11 +1434,11 @@
                     break;
                 case 'ArrowUp': // Start of track
                     e.preventDefault();
-                    els.audio.currentTime = loopA !== null ? loopA : 0;
+                    seekEngineTo(loopA !== null ? loopA : 0);
                     break;
                 case 'ArrowDown': // End of track
                     e.preventDefault();
-                    if (els.audio.duration) els.audio.currentTime = els.audio.duration - 0.1;
+                    if (getEngineDuration()) seekEngineTo(getEngineDuration() - 0.1);
                     break;
                 case 'PageUp': // Previous track
                     e.preventDefault();
@@ -1358,7 +1499,7 @@
                         if (memoryBanks[bankIndex] !== null) {
                             loopA = memoryBanks[bankIndex].a;
                             loopB = memoryBanks[bankIndex].b;
-                            if (loopA !== null) els.audio.currentTime = loopA;
+                            if (loopA !== null) seekEngineTo(loopA);
                             updateDualSliderUI();
                         }
                     }
@@ -1370,8 +1511,8 @@
         async function init() {
             // Link physical bluetooth controls to the web app buttons
             if ('mediaSession' in navigator) {
-                navigator.mediaSession.setActionHandler('play', () => { els.audio.play(); });
-                navigator.mediaSession.setActionHandler('pause', () => { els.audio.pause(); });
+                navigator.mediaSession.setActionHandler('play', () => { els.playBtn.click(); });
+                navigator.mediaSession.setActionHandler('pause', () => { els.playBtn.click(); });
                 navigator.mediaSession.setActionHandler('previoustrack', () => els.btnPrev.click());
                 navigator.mediaSession.setActionHandler('nexttrack', () => els.btnNext.click());
             }            
@@ -1485,6 +1626,9 @@
 
                         playlistFiles = newPlaylist;
                         currentFileIndex = -1;
+                        pauseMixedSources();
+                        mainBuffer = null;
+                        songOffsetAtAnchor = 0;
                         els.audio.pause();
                         els.audio.src = ''; 
                         els.title.innerText = 'No file loaded'; 
@@ -1520,7 +1664,7 @@
                 els.volSlider.value = savedVol;
             }
             if (savedSpeed !== null) {
-                els.audio.playbackRate = savedSpeed;
+                setEnginePlaybackRate(savedSpeed);
                 els.speedSlider.value = savedSpeed;
                 els.speedVal.innerText = formatSpeed(savedSpeed);
             }
@@ -1611,7 +1755,7 @@
                             if (memoryBanks[idx] !== null) {
                                 loopA = memoryBanks[idx].a;
                                 loopB = memoryBanks[idx].b;
-                                if (loopA !== null) els.audio.currentTime = loopA;
+                                if (loopA !== null) seekEngineTo(loopA);
                                 updateDualSliderUI();
                             }
                         }
@@ -1643,7 +1787,7 @@
                     // Restore position
                     const savedPos = localStorage.getItem(`pos_${playlistFiles[savedState.index].file.name}`);
                     if (savedPos !== null) {
-                        els.audio.currentTime = parseFloat(savedPos);
+                        seekEngineTo(parseFloat(savedPos), false);
                     }
                 }
             }
@@ -1881,7 +2025,11 @@
         window.deleteTrack = function(index) {
             playlistFiles.splice(index, 1);
             if (currentFileIndex === index) {
-                currentFileIndex = -1; els.audio.pause(); els.audio.src = ''; if (currentMainAudioUrl) { URL.revokeObjectURL(currentMainAudioUrl); currentMainAudioUrl = null; } els.title.innerText = 'No file loaded'; drawEmptyWaveform(); playNextValidTrack(index);
+                currentFileIndex = -1;
+                pauseMixedSources();
+                mainBuffer = null;
+                songOffsetAtAnchor = 0;
+                els.audio.pause(); els.audio.src = ''; if (currentMainAudioUrl) { URL.revokeObjectURL(currentMainAudioUrl); currentMainAudioUrl = null; } els.title.innerText = 'No file loaded'; drawEmptyWaveform(); playNextValidTrack(index);
             } else if (currentFileIndex > index) currentFileIndex--;
             renderPlaylist(); saveStateToDB();
         };
@@ -1920,6 +2068,9 @@
                 // Halt main playback
                 clearLoopPause();
                 
+                pauseMixedSources();
+                mainBuffer = null;
+                songOffsetAtAnchor = 0;
                 els.audio.pause();
                 els.audio.src = '';
                 if (currentMainAudioUrl) { URL.revokeObjectURL(currentMainAudioUrl); currentMainAudioUrl = null; }
@@ -1962,6 +2113,7 @@
             
             clearLoopPause();
             isSyncingUI = false;
+            pauseMixedSources();
 
             // Save the current A-B selection and active followers to the track in memory before switching
             if (currentFileIndex >= 0 && playlistFiles[currentFileIndex]) {
@@ -1998,19 +2150,30 @@
             currentMainAudioUrl = URL.createObjectURL(file);
             els.audio.src = currentMainAudioUrl;            
             els.audio.load();
+            mainBuffer = null;
+            songOffsetAtAnchor = 0;
+
+            ensureAudioContext();
+            try {
+                const arrBuf = await file.arrayBuffer();
+                mainBuffer = await sharedAudioCtx.decodeAudioData(arrBuf);
+                engineDuration = getEngineDuration();
+                applyLoadedDurationToUI(engineDuration);
+            } catch (e) {
+                console.warn("Failed to decode main buffer:", e);
+            }
 
             // Automatically restore the per-track followers saved to this track
             const savedFollowers = [...(playlistFiles[index].followerNames || [])];
-            savedFollowers.forEach(name => {
+            for (const name of savedFollowers) {
                 const fIdx = playlistFiles.findIndex(item => item.file.name === name);
                 if (fIdx > -1) {
-                    addFollower(fIdx, true);
+                    await addFollower(fIdx, true);
                 }
-            });
+            }
 
             if (autoPlay) {
-                ensureAudioContext();
-                els.audio.play().catch(e => console.log("Playback blocked until interacted"));
+                startMixedSources(0);
             }
             updatePlayState();
 
@@ -2028,98 +2191,110 @@
             }
 
             updateMemoryBankUI();
-            if (autoPlay) els.audio.currentTime = 0;
+            if (autoPlay) songOffsetAtAnchor = 0;
             if (saveState) saveStateToDB();
             await generateStaticWaveform(file);
         }
 
-        els.audio.addEventListener('loadedmetadata', () => {
-            els.timeDuration.innerText = formatTime(els.audio.duration);
+        function applyLoadedDurationToUI(dur) {
+            if (!dur || isNaN(dur)) return;
+            els.timeDuration.innerText = formatTime(dur);
             els.playhead.classList.remove('hidden');
-            els.sliderA.max = els.audio.duration; els.sliderB.max = els.audio.duration;
+            els.sliderA.max = dur; els.sliderB.max = dur;
             els.sliderA.disabled = false; els.sliderB.disabled = false;
             if (loopA === null) els.sliderA.value = 0;
-            if (loopB === null) els.sliderB.value = els.audio.duration;
+            if (loopB === null) els.sliderB.value = dur;
             // Only update current time if a loop exists, otherwise leave at 0 or init() restored position
-            if (loopA !== null && els.audio.currentTime === 0) els.audio.currentTime = loopA;
+            if (loopA !== null && songOffsetAtAnchor === 0) {
+                songOffsetAtAnchor = loopA;
+            }
             updateDualSliderUI();
+            syncPlaybackUI(songOffsetAtAnchor);
+        }
+
+        els.audio.addEventListener('loadedmetadata', () => {
+            if (!mainBuffer && els.audio.duration) {
+                applyLoadedDurationToUI(els.audio.duration);
+            }
         });
 
-        els.audio.addEventListener('timeupdate', () => {
-            if (!els.audio.duration) return;
-            const cur = els.audio.currentTime;
+        function syncPlaybackUI(cur) {
+            const dur = getEngineDuration();
+            if (!dur) return;
             if (currentFileIndex >= 0) localStorage.setItem(`pos_${playlistFiles[currentFileIndex].file.name}`, cur);
             els.timeCurrent.innerText = formatTime(cur);
-            const percent = (cur / els.audio.duration) * 100;
+            const percent = Math.min(100, Math.max(0, (cur / dur) * 100));
             els.progressFill.style.width = `${percent}%`; els.playhead.style.left = `${percent}%`;
+        }
 
-            // Drift correction for Follower Tracks (SILENT FIX)
-            if (followers.length > 0 && !els.audio.paused && !isSyncingUI) {
-                let needsSync = false;
-                followers.forEach(f => {
-                    if (!f.audio.paused && f.audio.readyState >= 3) {
-                        if (Math.abs(f.audio.currentTime - cur) > 0.30) {
-                            needsSync = true;
+        function startEngineClockLoop() {
+            if (rafPlayheadId !== null) cancelAnimationFrame(rafPlayheadId);
+            const tick = () => {
+                const dur = getEngineDuration();
+                if (!isEnginePlaying || !dur) {
+                    rafPlayheadId = null;
+                    return;
+                }
+                const cur = getEnginePosition();
+                syncPlaybackUI(cur);
+
+                if (loopA !== null && loopB !== null && cur >= loopB && !isLoopPausing) {
+                    if (els.loopIndef.checked) {
+                        const pauseTime = parseInt(els.loopPause.value) * 1000;
+                        if (pauseTime > 0) {
+                            isLoopPausing = true;
+                            pauseMixedSources();
+                            els.loopPauseIndicator.classList.remove('hidden');
+                            let timeLeft = pauseTime;
+                            els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
+                            loopPauseInterval = setInterval(() => {
+                                timeLeft -= 100;
+                                if (timeLeft <= 0) {
+                                    clearLoopPause();
+                                    startMixedSources(loopA);
+                                } else {
+                                    els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
+                                }
+                            }, 100);
+                        } else {
+                            startMixedSources(loopA);
+                        }
+                    } else {
+                        pauseMixedSources();
+                        if (els.chainTracks.checked) {
+                            playNextValidTrack(currentFileIndex + 1);
                         }
                     }
-                });
-
-                if (needsSync) {
-                    isSyncingUI = true;
-                    els.audio.pause();
-                    
-                    const target = els.audio.currentTime;
-                    // Protect iOS from InvalidStateError during background adjustments
-                    followers.forEach(f => {
-                        if(f.audio.readyState >= 1) f.audio.currentTime = target;
-                    });
-
-                    setTimeout(() => {
-                        els.audio.play().then(() => {
-                            isSyncingUI = false;
-                            updatePlayState();
-                        }).catch(e => {
-                            isSyncingUI = false;
-                            updatePlayState();
-                        });
-                    }, 100);
+                    return;
                 }
-            }
 
-            if (loopA !== null && loopB !== null && cur >= loopB && !isLoopPausing) {
-                if (els.loopIndef.checked) {
-                    const pauseTime = parseInt(els.loopPause.value) * 1000;
-                    if (pauseTime > 0) {
-                        isLoopPausing = true; els.audio.pause();
-                        
-                        els.loopPauseIndicator.classList.remove('hidden');
-                        let timeLeft = pauseTime;
-                        els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
-                        
-                        loopPauseInterval = setInterval(() => {
-                            timeLeft -= 100;
-                            if (timeLeft <= 0) {
-                                clearLoopPause();
-                                els.audio.currentTime = loopA;
-                                els.audio.play().catch(e => console.log(e));
-                            } else {
-                                els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
-                            }
-                        }, 100);
-                    } else { els.audio.currentTime = loopA; }
-                } else {
-                    // Play next track if chain tracks is enabled
-                    if (els.chainTracks.checked) {
+                if (cur >= dur) {
+                    stopMixedSources();
+                    isEnginePlaying = false;
+                    songOffsetAtAnchor = 0;
+                    syncPlaybackUI(0);
+                    updatePlayState();
+                    if (isRepeatTrack) {
+                        startMixedSources(0);
+                    } else if (els.chainTracks.checked) {
                         playNextValidTrack(currentFileIndex + 1);
-                    } else {
-                        els.audio.pause();
-                        updatePlayState();
                     }
+                    return;
                 }
+
+                rafPlayheadId = requestAnimationFrame(tick);
+            };
+            rafPlayheadId = requestAnimationFrame(tick);
+        }
+
+        els.audio.addEventListener('timeupdate', () => {
+            if (!mainBuffer && els.audio.duration && !isEnginePlaying) {
+                syncPlaybackUI(els.audio.currentTime);
             }
         });
 
         els.audio.addEventListener('ended', () => {
+            if (mainBuffer) return;
             if (isRepeatTrack) { els.audio.currentTime = 0; els.audio.play().catch(e => console.log(e)); } 
             else { 
                 if (els.chainTracks.checked) {
@@ -2132,7 +2307,7 @@
 
         function updatePlayState() {
             if (isSyncingUI) return; // Prevent flip-flap visually
-            if (els.audio.paused) { els.iconPlay.classList.remove('hidden'); els.iconPause.classList.add('hidden'); } 
+            if (!isEnginePlaying) { els.iconPlay.classList.remove('hidden'); els.iconPause.classList.add('hidden'); } 
             else { els.iconPlay.classList.add('hidden'); els.iconPause.classList.remove('hidden'); }
         }
         els.btnRepeat.onclick = () => {
@@ -2145,29 +2320,38 @@
             if (isRepeatPlaylist) els.btnPlaylistRepeat.classList.replace('text-slate-500', 'text-blue-400');
             else els.btnPlaylistRepeat.classList.replace('text-blue-400', 'text-slate-500');
         };
-        els.playBtn.onclick = () => { if (!els.audio.src) return; ensureAudioContext(); els.audio.paused ? els.audio.play() : els.audio.pause(); };
+        els.playBtn.onclick = () => {
+            if (!els.audio.src && !mainBuffer) return;
+            ensureAudioContext();
+            if (isEnginePlaying) {
+                pauseMixedSources();
+            } else {
+                startMixedSources(songOffsetAtAnchor);
+            }
+        };
         
         // Skip to Begin / Rewind logic fixed here to respect loopA
-        els.btnPrev.onclick = () => els.audio.currentTime = loopA !== null ? loopA : 0;
-        els.btnBack.onclick = () => els.audio.currentTime = Math.max(loopA !== null ? loopA : 0, els.audio.currentTime - 5);
+        els.btnPrev.onclick = () => seekEngineTo(loopA !== null ? loopA : 0);
+        els.btnBack.onclick = () => seekEngineTo(Math.max(loopA !== null ? loopA : 0, getEnginePosition() - 5));
         
-        els.btnFwd.onclick = () => els.audio.currentTime = Math.min(els.audio.duration, els.audio.currentTime + 5);
+        els.btnFwd.onclick = () => seekEngineTo(Math.min(getEngineDuration(), getEnginePosition() + 5));
         els.btnNext.onclick = () => playNextValidTrack(currentFileIndex + 1);
         els.volSlider.addEventListener('input', (e) => { ensureAudioContext(); setMasterVolume(e.target.value); localStorage.setItem('mp3_vol', e.target.value); });
         els.speedSlider.addEventListener('input', (e) => {
-            els.audio.playbackRate = e.target.value; els.speedVal.innerText = formatSpeed(e.target.value); localStorage.setItem('mp3_speed', e.target.value);
+            setEnginePlaybackRate(e.target.value); els.speedVal.innerText = formatSpeed(e.target.value); localStorage.setItem('mp3_speed', e.target.value);
         });
-        window.resetSpeed = function() { els.audio.playbackRate = 1; els.speedSlider.value = 1; els.speedVal.innerText = '1.0x'; localStorage.setItem('mp3_speed', 1); };
+        window.resetSpeed = function() { setEnginePlaybackRate(1); els.speedSlider.value = 1; els.speedVal.innerText = '1.0x'; localStorage.setItem('mp3_speed', 1); };
 
         function updateDualSliderUI() {
-            if (!els.audio.duration) {
+            const dur = getEngineDuration();
+            if (!dur) {
                 els.btnExportLoop.disabled = true;
                 return;
             }
             els.btnExportLoop.disabled = false;
 
             const aVal = loopA !== null ? loopA : 0;
-            const bVal = loopB !== null ? loopB : els.audio.duration;
+            const bVal = loopB !== null ? loopB : dur;
             if (loopA !== null && loopB !== null && loopA > loopB) loopA = loopB - 0.01;
 
             els.displayA.value = loopA !== null ? formatTime(loopA) : "--:--.-";
@@ -2179,46 +2363,49 @@
 
             if (loopA !== null || loopB !== null) {
                 els.dualFill.classList.remove('hidden');
-                els.dualFill.style.left = `${(aVal / els.audio.duration) * 100}%`;
-                els.dualFill.style.right = `${100 - ((bVal / els.audio.duration) * 100)}%`;
+                els.dualFill.style.left = `${(aVal / dur) * 100}%`;
+                els.dualFill.style.right = `${100 - ((bVal / dur) * 100)}%`;
             } else {
                 els.dualFill.classList.add('hidden');
             }
 
-            if (els.audio.duration && (loopA !== null || loopB !== null)) {
+            if (dur && (loopA !== null || loopB !== null)) {
                 els.selection.classList.remove('hidden');
-                els.selection.style.left = `${(aVal / els.audio.duration) * 100}%`;
-                els.selection.style.width = `${((bVal - aVal) / els.audio.duration) * 100}%`;
+                els.selection.style.left = `${(aVal / dur) * 100}%`;
+                els.selection.style.width = `${((bVal - aVal) / dur) * 100}%`;
             } else els.selection.classList.add('hidden');
             
             updateMemoryBankUI();
         }
 
-        els.btnSetA.onclick = () => { loopA = els.audio.currentTime; updateDualSliderUI(); saveStateToDB(); };
-        els.btnSetB.onclick = () => { loopB = els.audio.currentTime; updateDualSliderUI(); saveStateToDB(); };
+        els.btnSetA.onclick = () => { loopA = getEnginePosition(); updateDualSliderUI(); saveStateToDB(); };
+        els.btnSetB.onclick = () => { loopB = getEnginePosition(); updateDualSliderUI(); saveStateToDB(); };
         window.nudgeLoop = function(type, amt) {
-            if (type === 'A' && loopA !== null) { loopA = Math.max(0, loopA + amt); if (loopB !== null) loopA = Math.min(loopA, loopB - 0.1); els.audio.currentTime = loopA; }
-            if (type === 'B' && loopB !== null) { loopB = Math.min(els.audio.duration, loopB + amt); if (loopA !== null) loopB = Math.max(loopB, loopA + 0.1); els.audio.currentTime = loopB; }
+            const dur = getEngineDuration();
+            if (type === 'A' && loopA !== null) { loopA = Math.max(0, loopA + amt); if (loopB !== null) loopA = Math.min(loopA, loopB - 0.1); seekEngineTo(loopA); }
+            if (type === 'B' && loopB !== null) { loopB = Math.min(dur, loopB + amt); if (loopA !== null) loopB = Math.max(loopB, loopA + 0.1); seekEngineTo(loopB); }
             updateDualSliderUI(); saveStateToDB();
         };
         function clearLoop() { 
             clearLoopPause();
-            loopA = null; loopB = null; if(els.audio.duration) els.sliderB.value = els.audio.duration; els.sliderA.value = 0; updateDualSliderUI(); saveStateToDB(); 
+            const dur = getEngineDuration();
+            loopA = null; loopB = null; if(dur) els.sliderB.value = dur; els.sliderA.value = 0; updateDualSliderUI(); saveStateToDB(); 
         }
         els.btnClearLoop.onclick = clearLoop;
 
         function handleTimeInput(e, type) {
-            if (!els.audio.duration) return;
+            const dur = getEngineDuration();
+            if (!dur) return;
             const str = e.target.value.trim();
             if (str === '--:--.-' || str === '') { updateDualSliderUI(); return; }
             let parsed = parseTime(str);
             if (isNaN(parsed)) { updateDualSliderUI(); return; }
             if (type === 'A') {
                 if (loopA === null) loopA = 0; loopA = Math.max(0, parsed); if (loopB !== null) loopA = Math.min(loopA, loopB - 0.1);
-                loopA = Math.min(loopA, els.audio.duration - 0.1); els.audio.currentTime = loopA;
+                loopA = Math.min(loopA, dur - 0.1); seekEngineTo(loopA);
             } else {
-                if (loopB === null) loopB = els.audio.duration; loopB = Math.min(els.audio.duration, parsed); if (loopA !== null) loopB = Math.max(loopB, loopA + 0.1);
-                els.audio.currentTime = loopB;
+                if (loopB === null) loopB = dur; loopB = Math.min(dur, parsed); if (loopA !== null) loopB = Math.max(loopB, loopA + 0.1);
+                seekEngineTo(loopB);
             }
             updateDualSliderUI(); saveStateToDB();
         }
@@ -2226,16 +2413,18 @@
         els.displayB.addEventListener('change', (e) => handleTimeInput(e, 'B'));
 
         els.sliderA.addEventListener('input', (e) => {
+            const dur = getEngineDuration();
             ignoreSliderInput = true; let val = parseFloat(e.target.value);
-            const maxVal = loopB !== null ? loopB - 0.1 : els.audio.duration - 0.1;
+            const maxVal = loopB !== null ? loopB - 0.1 : dur - 0.1;
             if (val > maxVal) { val = maxVal; e.target.value = val; }
-            loopA = val; els.audio.currentTime = val; updateDualSliderUI(); ignoreSliderInput = false;
+            loopA = val; seekEngineTo(val, false); updateDualSliderUI(); ignoreSliderInput = false;
         });
         els.sliderB.addEventListener('input', (e) => {
+            const dur = getEngineDuration();
             ignoreSliderInput = true; let val = parseFloat(e.target.value);
-            const minVal = loopA !== null ? loopA + 0.1 : 0.1;
+            const minVal = loopA !== null ? loopA + 0.1 : Math.min(0.1, dur);
             if (val < minVal) { val = minVal; e.target.value = val; }
-            loopB = val; els.audio.currentTime = val; updateDualSliderUI(); ignoreSliderInput = false;
+            loopB = val; seekEngineTo(val, false); updateDualSliderUI(); ignoreSliderInput = false;
         });
         // Save state when slider is released
         els.sliderA.addEventListener('change', saveStateToDB);
@@ -2253,7 +2442,7 @@
             try {
                 const arrayBuffer = await file.arrayBuffer();
                 ensureAudioContext();
-                const audioBuffer = await sharedAudioCtx.decodeAudioData(arrayBuffer);
+                const audioBuffer = mainBuffer || await sharedAudioCtx.decodeAudioData(arrayBuffer);
                 const channelData = audioBuffer.getChannelData(0);
                 const step = Math.ceil(channelData.length / 1000);
                 peaks = [];
@@ -2288,12 +2477,13 @@
         let dragState = { active: false, type: null, startX: 0, clickTime: 0, isDragging: false };
 
         function handleDragStart(e, type, container) {
-            if (!els.audio.duration) return;
+            const dur = getEngineDuration();
+            if (!dur) return;
             const rect = container.getBoundingClientRect();
             dragState.active = true;
             dragState.type = type;
             dragState.startX = e.clientX - rect.left;
-            dragState.clickTime = (dragState.startX / rect.width) * els.audio.duration;
+            dragState.clickTime = (dragState.startX / rect.width) * dur;
             dragState.isDragging = false;
         }
 
@@ -2304,7 +2494,8 @@
         });
 
         window.addEventListener('mousemove', (e) => {
-            if (!dragState.active || !els.audio.duration) return;
+            const dur = getEngineDuration();
+            if (!dragState.active || !dur) return;
             const rect = dragState.type === 'canvas' ? els.canvas.getBoundingClientRect() : els.progressContainer.getBoundingClientRect();
             let currentX = e.clientX - rect.left;
             
@@ -2314,7 +2505,7 @@
             
             if (dragState.isDragging) {
                 let dragX = Math.max(0, Math.min(currentX, rect.width));
-                const time = (dragX / rect.width) * els.audio.duration;
+                const time = (dragX / rect.width) * dur;
                 loopA = Math.min(dragState.clickTime, time);
                 loopB = Math.max(dragState.clickTime, time);
                 updateDualSliderUI();
@@ -2327,11 +2518,11 @@
                 if (dragState.isDragging) {
                     dragState.isDragging = false;
                     if (loopA !== null && loopB !== null && (loopB - loopA) < 0.1) loopB = null;
-                    if (loopA !== null) els.audio.currentTime = loopA;
+                    if (loopA !== null) seekEngineTo(loopA);
                     updateDualSliderUI();
                     saveStateToDB();
                 } else {
-                    els.audio.currentTime = dragState.clickTime;
+                    seekEngineTo(dragState.clickTime);
                 }
             }
         });
@@ -2505,7 +2696,7 @@
             response.files.forEach(function(f) {
                 const li = document.createElement('li');
                 li.className = "flex justify-between items-center p-2 hover:bg-slate-800 rounded group cursor-pointer text-sm text-slate-300 border border-transparent hover:border-slate-700 transition-colors gap-2";
-                li.innerHTML = '<div class="flex items-start gap-2 pr-2 flex-grow min-w-0"><svg class="w-5 h-5 text-blue-400 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3"></path></svg><span class="break-words break-all whitespace-normal leading-tight">' + f.name + '</span></div><button class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs transition-opacity shadow shrink-0">Add</button>';
+                li.innerHTML = '<div class="flex items-start gap-2 pr-2 flex-grow min-w-0"><svg class="w-5 h-5 text-blue-400 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm9-13l-12 3"></path></svg><span class="break-words break-all whitespace-normal leading-tight">' + f.name + '</span></div><button class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs transition-opacity shadow shrink-0">Add</button>';
                 li.onclick = function() { loadSingleDriveFile(f.id, f.name, li); };
                 els.driveFileList.appendChild(li);
             });
@@ -2583,7 +2774,7 @@
                 files.forEach(function(f) {
                     const li = document.createElement('li');
                     li.className = "flex justify-between items-center p-2 hover:bg-slate-800 rounded group cursor-pointer text-sm text-slate-300 border border-transparent hover:border-slate-700 transition-colors gap-2";
-                    li.innerHTML = '<div class="flex items-start gap-2 pr-2 flex-grow min-w-0"><svg class="w-5 h-5 text-blue-400 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zM9 10l12-3"></path></svg><span class="break-words break-all whitespace-normal leading-tight">' + f.name + '</span></div><button class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs transition-opacity shadow shrink-0">Add</button>';
+                    li.innerHTML = '<div class="flex items-start gap-2 pr-2 flex-grow min-w-0"><svg class="w-5 h-5 text-blue-400 shrink-0 mt-0.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 19V6l12-3v13M9 19c0 1.105-1.343 2-3 2s-3-.895-3-2 1.343-2 3-2 3 .895 3 2zm9-13l-12 3"></path></svg><span class="break-words break-all whitespace-normal leading-tight">' + f.name + '</span></div><button class="opacity-100 sm:opacity-0 sm:group-hover:opacity-100 px-3 py-1 bg-blue-600 hover:bg-blue-500 text-white rounded text-xs transition-opacity shadow shrink-0">Add</button>';
                     li.onclick = function() { loadSingleDriveFile(f.id, f.name, li); };
                     els.driveFileList.appendChild(li);
                 });
@@ -2708,7 +2899,7 @@
                     const file = playlistFiles[currentFileIndex].file;
                     const arrayBuffer = await file.arrayBuffer();
                     ensureAudioContext();
-                    const audioBuffer = await sharedAudioCtx.decodeAudioData(arrayBuffer);
+                    const audioBuffer = mainBuffer || await sharedAudioCtx.decodeAudioData(arrayBuffer);
                     
                     const start = loopA !== null ? loopA : 0;
                     const end = loopB !== null ? loopB : audioBuffer.duration;
@@ -2724,7 +2915,7 @@
                     const followerBuffers = [];
                     for (const f of followers) {
                         try {
-                            const fBuffer = await sharedAudioCtx.decodeAudioData(await f.file.arrayBuffer());
+                            const fBuffer = f.buffer || await sharedAudioCtx.decodeAudioData(await f.file.arrayBuffer());
                             followerBuffers.push({ buffer: fBuffer, volume: f.volume });
                         } catch (e) {
                             console.warn("Could not decode follower for export", e);
