@@ -533,7 +533,7 @@
             </h3>
             
             <p class="text-xs text-slate-500 mb-4 font-mono">
-                Version 3.2.0 &bull; December 2026
+                Version 3.2.1 &bull; December 2026
             </p>
             
             <p class="text-sm text-slate-300 mb-4 leading-relaxed">
@@ -1398,7 +1398,7 @@
                 renderPlaylist();
                 
                 if (targetIndex >= 0 && playlistFiles[targetIndex] && !playlistFiles[targetIndex].disabled) {
-                    playTrack(targetIndex, false, false);
+                    await playTrack(targetIndex, false, false);
                 } else {
                     els.audio.src = ''; 
                     els.title.innerText = 'No file loaded'; 
@@ -1407,7 +1407,7 @@
                     updateDualSliderUI();
                 }
                 
-                saveStateToDB();
+                await saveStateToDB();
                 els.playlistsModal.classList.add('hidden');
             }
         }
