@@ -533,7 +533,7 @@
             </h3>
             
             <p class="text-xs text-slate-500 mb-4 font-mono">
-                Version 3.2.1 &bull; December 2026
+                Version 3.3.0 &bull; December 2026
             </p>
             
             <p class="text-sm text-slate-300 mb-4 leading-relaxed">
@@ -728,6 +728,11 @@
         let mainGainNode = null;
         let mainBuffer = null;
         let mainSourceNode = null; // Active AudioBufferSourceNode for main track
+        let mainPitchNode = null; // SoundTouch AudioWorklet keeps pitch unchanged when playback speed changes
+        let SoundTouchNodeClass = null;
+        let pitchWorkletPromise = null;
+        let pendingPitchStartId = 0;
+        let pitchWorkletErrorShown = false;
         let currentMasterVolume = 1.0;
         let currentPlaybackRate = 1.0;
 
@@ -866,12 +871,20 @@
                 try { mainSourceNode.disconnect(); } catch (_) {}
                 mainSourceNode = null;
             }
+            if (mainPitchNode) {
+                try { mainPitchNode.disconnect(); } catch (_) {}
+                mainPitchNode = null;
+            }
             followers.forEach((f) => {
                 if (f.sourceNode) {
                     f.sourceNode.onended = null;
                     try { f.sourceNode.stop(); } catch (_) {}
                     try { f.sourceNode.disconnect(); } catch (_) {}
                     f.sourceNode = null;
+                }
+                if (f.pitchNode) {
+                    try { f.pitchNode.disconnect(); } catch (_) {}
+                    f.pitchNode = null;
                 }
             });
             if (rafPlayheadId !== null) {
@@ -880,8 +893,41 @@
             }
         }
 
+        // Load SoundTouch only when playback starts. AudioBufferSourceNode playbackRate
+        // changes pitch by itself, so every source must pass through this AudioWorklet.
+        async function ensurePitchWorklet() {
+            if (SoundTouchNodeClass) return;
+            if (!pitchWorkletPromise) {
+                pitchWorkletPromise = (async () => {
+                    const soundTouchModule = await import('https://cdn.jsdelivr.net/npm/@soundtouchjs/audio-worklet@2.1.1/+esm');
+                    await soundTouchModule.SoundTouchNode.register(
+                        sharedAudioCtx,
+                        'https://esm.sh/@soundtouchjs/audio-worklet@2.1.1/processor'
+                    );
+                    SoundTouchNodeClass = soundTouchModule.SoundTouchNode;
+                })();
+            }
+            await pitchWorkletPromise;
+        }
+
         function startMixedSources(offsetSec = songOffsetAtAnchor) {
             ensureAudioContext();
+
+            // Wait for the pitch-preserving processor before starting any track.
+            if (!SoundTouchNodeClass) {
+                const requestId = ++pendingPitchStartId;
+                ensurePitchWorklet().then(() => {
+                    if (requestId === pendingPitchStartId) startMixedSources(offsetSec);
+                }).catch((error) => {
+                    console.error('Pitch-preserving audio processor could not be loaded:', error);
+                    if (!pitchWorkletErrorShown) {
+                        pitchWorkletErrorShown = true;
+                        alert('Pitch-preserving playback could not be initialized. Please check your internet connection and reload the page.');
+                    }
+                });
+                return;
+            }
+
             stopMixedSources();
 
             const dur = getEngineDuration();
@@ -893,7 +939,11 @@
                 const src = sharedAudioCtx.createBufferSource();
                 src.buffer = mainBuffer;
                 src.playbackRate.value = currentPlaybackRate;
-                src.connect(mainGainNode);
+                mainPitchNode = new SoundTouchNodeClass({ context: sharedAudioCtx });
+                mainPitchNode.playbackRate.value = currentPlaybackRate;
+                mainPitchNode.pitch.value = 1.0;
+                mainPitchNode.connect(mainGainNode);
+                src.connect(mainPitchNode);
                 src.start(scheduledStart, safeOffset);
                 mainSourceNode = src;
             }
@@ -903,7 +953,11 @@
                     const fSrc = sharedAudioCtx.createBufferSource();
                     fSrc.buffer = f.buffer;
                     fSrc.playbackRate.value = currentPlaybackRate;
-                    fSrc.connect(f.gainNode);
+                    f.pitchNode = new SoundTouchNodeClass({ context: sharedAudioCtx });
+                    f.pitchNode.playbackRate.value = currentPlaybackRate;
+                    f.pitchNode.pitch.value = 1.0;
+                    f.pitchNode.connect(f.gainNode);
+                    fSrc.connect(f.pitchNode);
                     fSrc.start(scheduledStart, safeOffset);
                     f.sourceNode = fSrc;
                 }
@@ -917,6 +971,7 @@
         }
 
         function pauseMixedSources() {
+            pendingPitchStartId++;
             if (!isEnginePlaying) {
                 stopMixedSources();
                 updatePlayState();
@@ -960,10 +1015,16 @@
             if (mainSourceNode && sharedAudioCtx) {
                 mainSourceNode.playbackRate.setTargetAtTime(parsed, sharedAudioCtx.currentTime, 0.015);
             }
+            if (mainPitchNode && sharedAudioCtx) {
+                mainPitchNode.playbackRate.setTargetAtTime(parsed, sharedAudioCtx.currentTime, 0.015);
+            }
             followers.forEach((f) => {
                 f.audio.playbackRate = parsed;
                 if (f.sourceNode && sharedAudioCtx) {
                     f.sourceNode.playbackRate.setTargetAtTime(parsed, sharedAudioCtx.currentTime, 0.015);
+                }
+                if (f.pitchNode && sharedAudioCtx) {
+                    f.pitchNode.playbackRate.setTargetAtTime(parsed, sharedAudioCtx.currentTime, 0.015);
                 }
             });
         }
@@ -1099,6 +1160,7 @@
                 objectUrl: followerUrl,
                 gainNode: fGainNode,
                 sourceNode: fSourceNode,
+                pitchNode: null,
                 volume: 1.0,
                 muted: false
             };
@@ -1138,6 +1200,9 @@
                     try { followers[index].sourceNode.stop(); } catch (_) {}
                     try { followers[index].sourceNode.disconnect(); } catch (e) {}
                 }
+                if (followers[index].pitchNode) {
+                    try { followers[index].pitchNode.disconnect(); } catch (e) {}
+                }
                 if (followers[index].gainNode) {
                     try { followers[index].gainNode.disconnect(); } catch (e) {}
                 }
@@ -1156,6 +1221,7 @@
                     try { f.sourceNode.stop(); } catch (_) {}
                     try { f.sourceNode.disconnect(); } catch (e) {}
                 }
+                if (f.pitchNode) { try { f.pitchNode.disconnect(); } catch (e) {} }
                 if (f.gainNode) { try { f.gainNode.disconnect(); } catch (e) {} }
             });
             followers = [];
