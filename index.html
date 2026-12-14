@@ -533,7 +533,7 @@
             </h3>
             
             <p class="text-xs text-slate-500 mb-4 font-mono">
-                Version 3.3.0 &bull; December 2026
+                Version 3.3.1 &bull; December 2026
             </p>
             
             <p class="text-sm text-slate-300 mb-4 leading-relaxed">
@@ -742,6 +742,7 @@
         let ctxTimeAtAnchor = 0;
         let engineDuration = 0;
         let rafPlayheadId = null;
+        let backgroundClockId = null; // Keeps end-of-track & A-B loop checks running when screen is locked
         let iosSessionPrimed = false;
         let silentAudioEl = null;
 
@@ -772,6 +773,7 @@
             const audio = document.createElement("audio");
             audio.src = URL.createObjectURL(blob);
             audio.loop = true;
+            audio.volume = 0.01; // Non-zero volume prevents iOS from treating it as muted
             audio.setAttribute("playsinline", "");
             audio.setAttribute("webkit-playsinline", "");
             audio.preload = "auto";
@@ -780,6 +782,9 @@
         }
 
         function primeIosAudioSession() {
+            if ('audioSession' in navigator) {
+                try { navigator.audioSession.type = 'playback'; } catch (_) {}
+            }
             const mediaEl = getSilentMediaElement();
             if (mediaEl.paused) {
                 mediaEl.play().then(() => {
@@ -788,7 +793,16 @@
             }
         }
 
+        function stopIosAudioSession() {
+            if (silentAudioEl && !silentAudioEl.paused) {
+                silentAudioEl.pause();
+            }
+        }
+
         function ensureAudioContext() {
+            if ('audioSession' in navigator) {
+                try { navigator.audioSession.type = 'playback'; } catch (_) {}
+            }
             if (!sharedAudioCtx) {
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
                 sharedAudioCtx = new AudioCtx();
@@ -891,6 +905,10 @@
                 cancelAnimationFrame(rafPlayheadId);
                 rafPlayheadId = null;
             }
+            if (backgroundClockId !== null) {
+                clearInterval(backgroundClockId);
+                backgroundClockId = null;
+            }
         }
 
         // Load SoundTouch only when playback starts. AudioBufferSourceNode playbackRate
@@ -935,6 +953,9 @@
             const lookahead = 0.08; // 80ms lookahead locks all sources onto the exact same hardware frame
             const scheduledStart = sharedAudioCtx.currentTime + lookahead;
 
+            let longestSource = null;
+            let longestDuration = 0;
+
             if (mainBuffer && safeOffset < mainBuffer.duration) {
                 const src = sharedAudioCtx.createBufferSource();
                 src.buffer = mainBuffer;
@@ -946,6 +967,8 @@
                 src.connect(mainPitchNode);
                 src.start(scheduledStart, safeOffset);
                 mainSourceNode = src;
+                longestSource = src;
+                longestDuration = mainBuffer.duration;
             }
 
             followers.forEach((f) => {
@@ -960,26 +983,42 @@
                     fSrc.connect(f.pitchNode);
                     fSrc.start(scheduledStart, safeOffset);
                     f.sourceNode = fSrc;
+                    if (f.buffer.duration > longestDuration) {
+                        longestSource = fSrc;
+                        longestDuration = f.buffer.duration;
+                    }
                 }
             });
+
+            // Audio-thread end handler: fires reliably on iOS even when the screen is locked
+            if (longestSource) {
+                longestSource.onended = () => {
+                    if (!isEnginePlaying) return;
+                    if (longestSource !== mainSourceNode && !followers.some(f => f.sourceNode === longestSource)) return;
+                    handleTrackEnd();
+                };
+            }
 
             songOffsetAtAnchor = safeOffset;
             ctxTimeAtAnchor = scheduledStart;
             isEnginePlaying = true;
+            primeIosAudioSession();
             updatePlayState();
             startEngineClockLoop();
         }
 
-        function pauseMixedSources() {
+        function pauseMixedSources(keepSessionAlive = false) {
             pendingPitchStartId++;
             if (!isEnginePlaying) {
                 stopMixedSources();
+                if (!keepSessionAlive) stopIosAudioSession();
                 updatePlayState();
                 return;
             }
             songOffsetAtAnchor = getEnginePosition();
             stopMixedSources();
             isEnginePlaying = false;
+            if (!keepSessionAlive) stopIosAudioSession();
             updatePlayState();
         }
 
@@ -1038,8 +1077,10 @@
             if (!isEnginePlaying || document.hidden || !sharedAudioCtx) return;
             if (sharedAudioCtx.state !== 'running') {
                 try { await sharedAudioCtx.resume(); } catch (_) {}
+                resyncMixedSources(getEnginePosition());
+            } else {
+                syncPlaybackUI(getEnginePosition());
             }
-            resyncMixedSources(getEnginePosition());
         });
 
         // State variables
@@ -2223,6 +2264,7 @@
                     if (!playlistFiles[i].disabled) { playTrack(i); return; }
                 }
             }
+            stopIosAudioSession();
             els.iconPlay.classList.remove('hidden'); els.iconPause.classList.add('hidden');
         }
 
@@ -2231,7 +2273,7 @@
             
             clearLoopPause();
             isSyncingUI = false;
-            pauseMixedSources();
+            pauseMixedSources(autoPlay); // Keep iOS background audio session alive when auto-advancing
 
             // Save the current A-B selection and active followers to the track in memory before switching
             if (currentFileIndex >= 0 && playlistFiles[currentFileIndex]) {
@@ -2345,61 +2387,82 @@
             els.progressFill.style.width = `${percent}%`; els.playhead.style.left = `${percent}%`;
         }
 
+        function handleTrackEnd() {
+            stopMixedSources();
+            isEnginePlaying = false;
+            songOffsetAtAnchor = 0;
+            syncPlaybackUI(0);
+            updatePlayState();
+            if (isRepeatTrack) {
+                startMixedSources(0);
+            } else if (els.chainTracks.checked) {
+                playNextValidTrack(currentFileIndex + 1);
+            } else {
+                stopIosAudioSession();
+            }
+        }
+
+        function checkEngineProgress() {
+            const dur = getEngineDuration();
+            if (!isEnginePlaying || !dur) return false;
+            const cur = getEnginePosition();
+            if (!document.hidden) syncPlaybackUI(cur);
+
+            if (loopA !== null && loopB !== null && cur >= loopB && !isLoopPausing) {
+                if (els.loopIndef.checked) {
+                    const pauseTime = parseInt(els.loopPause.value) * 1000;
+                    if (pauseTime > 0) {
+                        isLoopPausing = true;
+                        pauseMixedSources(true); // Keep iOS session alive during loop pause
+                        els.loopPauseIndicator.classList.remove('hidden');
+                        let timeLeft = pauseTime;
+                        els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
+                        loopPauseInterval = setInterval(() => {
+                            timeLeft -= 100;
+                            if (timeLeft <= 0) {
+                                clearLoopPause();
+                                startMixedSources(loopA);
+                            } else {
+                                els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
+                            }
+                        }, 100);
+                    } else {
+                        startMixedSources(loopA);
+                    }
+                } else {
+                    pauseMixedSources(els.chainTracks.checked);
+                    if (els.chainTracks.checked) {
+                        playNextValidTrack(currentFileIndex + 1);
+                    }
+                }
+                return false;
+            }
+
+            if (cur >= dur) {
+                handleTrackEnd();
+                return false;
+            }
+
+            return true;
+        }
+
         function startEngineClockLoop() {
             if (rafPlayheadId !== null) cancelAnimationFrame(rafPlayheadId);
+            if (backgroundClockId !== null) clearInterval(backgroundClockId);
+
+            // Background fallback: runs while iOS screen is locked (when rAF is paused)
+            backgroundClockId = setInterval(() => {
+                if (!checkEngineProgress() && backgroundClockId !== null) {
+                    clearInterval(backgroundClockId);
+                    backgroundClockId = null;
+                }
+            }, 250);
+
             const tick = () => {
-                const dur = getEngineDuration();
-                if (!isEnginePlaying || !dur) {
+                if (!checkEngineProgress()) {
                     rafPlayheadId = null;
                     return;
                 }
-                const cur = getEnginePosition();
-                syncPlaybackUI(cur);
-
-                if (loopA !== null && loopB !== null && cur >= loopB && !isLoopPausing) {
-                    if (els.loopIndef.checked) {
-                        const pauseTime = parseInt(els.loopPause.value) * 1000;
-                        if (pauseTime > 0) {
-                            isLoopPausing = true;
-                            pauseMixedSources();
-                            els.loopPauseIndicator.classList.remove('hidden');
-                            let timeLeft = pauseTime;
-                            els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
-                            loopPauseInterval = setInterval(() => {
-                                timeLeft -= 100;
-                                if (timeLeft <= 0) {
-                                    clearLoopPause();
-                                    startMixedSources(loopA);
-                                } else {
-                                    els.loopCountdown.innerText = (timeLeft / 1000).toFixed(1);
-                                }
-                            }, 100);
-                        } else {
-                            startMixedSources(loopA);
-                        }
-                    } else {
-                        pauseMixedSources();
-                        if (els.chainTracks.checked) {
-                            playNextValidTrack(currentFileIndex + 1);
-                        }
-                    }
-                    return;
-                }
-
-                if (cur >= dur) {
-                    stopMixedSources();
-                    isEnginePlaying = false;
-                    songOffsetAtAnchor = 0;
-                    syncPlaybackUI(0);
-                    updatePlayState();
-                    if (isRepeatTrack) {
-                        startMixedSources(0);
-                    } else if (els.chainTracks.checked) {
-                        playNextValidTrack(currentFileIndex + 1);
-                    }
-                    return;
-                }
-
                 rafPlayheadId = requestAnimationFrame(tick);
             };
             rafPlayheadId = requestAnimationFrame(tick);
@@ -2427,6 +2490,20 @@
             if (isSyncingUI) return; // Prevent flip-flap visually
             if (!isEnginePlaying) { els.iconPlay.classList.remove('hidden'); els.iconPause.classList.add('hidden'); } 
             else { els.iconPlay.classList.add('hidden'); els.iconPause.classList.remove('hidden'); }
+
+            if ('mediaSession' in navigator) {
+                navigator.mediaSession.playbackState = isEnginePlaying ? 'playing' : 'paused';
+                const dur = getEngineDuration();
+                if (dur > 0 && 'setPositionState' in navigator.mediaSession) {
+                    try {
+                        navigator.mediaSession.setPositionState({
+                            duration: dur,
+                            playbackRate: currentPlaybackRate,
+                            position: Math.min(getEnginePosition(), dur)
+                        });
+                    } catch (_) {}
+                }
+            }
         }
         els.btnRepeat.onclick = () => {
             isRepeatTrack = !isRepeatTrack;
